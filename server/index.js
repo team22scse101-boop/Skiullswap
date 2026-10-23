@@ -5,6 +5,10 @@ const { Server } = require('socket.io');
 const cors = require('cors');
 const mongoose = require('mongoose');
 require('dotenv').config();
+const logger = require('./middleware/logger');
+
+// Write session-start banner to terminal + log file immediately
+logger.sessionStart();
 
 const app = express();
 const server = http.createServer(app);
@@ -29,9 +33,9 @@ app.use(express.json());
 // MongoDB connection
 const MONGO_URI = process.env.MONGO_URI;
 mongoose.connect(MONGO_URI).then(() => {
-  console.log('MongoDB connected to skillswap database');
+  logger.db('MongoDB connected to skillswap database');
 }).catch((err) => {
-  console.error('MongoDB connection error:', err);
+  logger.error('MongoDB connection error', { message: err.message });
 });
 
 // Socket.IO connection handling
@@ -44,7 +48,7 @@ io.on('connection', (socket) => {
   socket.on('user_online', (userId) => {
     if (userId) {
       onlineUsers.set(userId, socket.id);
-      console.log(`👤 User ${userId} is now online (socket: ${socket.id})`);
+      logger.socket(`User ${userId} is now online`, { socketId: socket.id });
     }
   });
 
@@ -55,7 +59,7 @@ io.on('connection', (socket) => {
     socket.join(roomId);
     // Notify others in the room that this user joined
     socket.to(roomId).emit('user_joined_chat', { oderId: userId });
-    console.log(`💬 User ${userId} joined chat room: ${roomId}`);
+    logger.socket(`User ${userId} joined chat room`, { room: roomId });
   });
 
   // Leave a chat room
@@ -64,7 +68,7 @@ io.on('connection', (socket) => {
     // Notify others in the room that this user left
     socket.to(roomId).emit('user_left_chat', { oderId: userId });
     socket.leave(roomId);
-    console.log(`👋 User ${userId} left chat room: ${roomId}`);
+    logger.socket(`User ${userId} left chat room`, { room: roomId });
   });
 
   // Check if a user is in a specific chat room
@@ -99,7 +103,6 @@ io.on('connection', (socket) => {
         socket.emit('message_error', { error: 'User not found' });
         return;
       }
-
       // Check if sender is blocked by receiver
       if (receiver.blockedUsers && receiver.blockedUsers.some(id => id.toString() === senderId)) {
         socket.emit('message_error', { error: 'You cannot send messages to this user.', blocked: true });
@@ -142,9 +145,9 @@ io.on('connection', (socket) => {
         });
       }
 
-      console.log(`✅ Message delivered to room ${roomId}`);
+      logger.socket(`Message delivered`, { room: roomId, from: senderId, to: receiverId });
     } catch (err) {
-      console.error('Error saving/sending message:', err);
+      logger.error('Error saving/sending message', { message: err.message });
       socket.emit('message_error', { error: 'Failed to send message' });
     }
   });
@@ -161,13 +164,16 @@ io.on('connection', (socket) => {
     for (const [userId, socketId] of onlineUsers.entries()) {
       if (socketId === socket.id) {
         onlineUsers.delete(userId);
-        console.log(`🔴 User ${userId} went offline`);
+        logger.socket(`User ${userId} went offline`, { socketId: socket.id });
         break;
       }
     }
-    console.log('🔌 User disconnected:', socket.id);
+    logger.socket(`Socket disconnected`, { socketId: socket.id });
   });
 });
+
+// Mount HTTP request logger middleware
+app.use(logger.requestMiddleware());
 
 // Make io accessible to routes
 app.set('io', io);
@@ -422,5 +428,6 @@ if (process.env.NODE_ENV === 'production') {
 
 const PORT = process.env.PORT || 5000;
 server.listen(PORT, () => {
-  console.log(`Server running on port ${PORT} with Socket.IO enabled`);
+  logger.boot(`Server running on port ${PORT} with Socket.IO enabled`);
+  logger.info(`Log file → ${logger.filePath}`);
 }); 

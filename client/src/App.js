@@ -2491,6 +2491,15 @@ function AdminDashboard() {
   const [searchTerm, setSearchTerm] = useState('');
   const [allSkills, setAllSkills] = useState([]);
   const [skillSearch, setSkillSearch] = useState('');
+  // Activity Logs state
+  const [activityLogs, setActivityLogs] = useState([]);
+  const [logsPage, setLogsPage] = useState(1);
+  const [logsTotalPages, setLogsTotalPages] = useState(1);
+  const [logsTotal, setLogsTotal] = useState(0);
+  const [logsSearch, setLogsSearch] = useState('');
+  const [logsActionFilter, setLogsActionFilter] = useState('');
+  const [logsLoading, setLogsLoading] = useState(false);
+  const [logsSummary, setLogsSummary] = useState([]);
 
   // Check if user is admin
   useEffect(() => {
@@ -2637,10 +2646,80 @@ function AdminDashboard() {
     }
   };
 
+  const fetchActivityLogs = async (page = 1) => {
+    setLogsLoading(true);
+    try {
+      const params = new URLSearchParams({
+        page,
+        limit: 20,
+        ...(logsSearch && { search: logsSearch }),
+        ...(logsActionFilter && { action: logsActionFilter })
+      });
+      const [logsRes, summaryRes] = await Promise.all([
+        fetch(`/api/admin/activity-logs?${params}`, { headers: { 'x-user-id': userId } }),
+        fetch('/api/admin/activity-logs/summary', { headers: { 'x-user-id': userId } })
+      ]);
+      const logsData = await logsRes.json();
+      const summaryData = await summaryRes.json();
+      setActivityLogs(logsData.logs || []);
+      setLogsPage(logsData.pagination?.page || 1);
+      setLogsTotalPages(logsData.pagination?.pages || 1);
+      setLogsTotal(logsData.pagination?.total || 0);
+      setLogsSummary(summaryData.summary || []);
+    } catch (err) {
+      console.error('Error fetching activity logs:', err);
+    } finally {
+      setLogsLoading(false);
+    }
+  };
+
+  const handleClearLogs = async () => {
+    if (!window.confirm(`⚠️ CLEAR ALL LOGS\n\nThis will permanently delete all ${logsTotal} activity log entries.\n\nThis action cannot be undone. Continue?`)) return;
+    try {
+      const res = await fetch('/api/admin/activity-logs', {
+        method: 'DELETE',
+        headers: { 'x-user-id': userId }
+      });
+      const data = await res.json();
+      alert(data.message);
+      fetchActivityLogs(1);
+      fetchStats();
+    } catch (err) {
+      alert('Error clearing logs');
+    }
+  };
+
+  const handleExportLogs = () => {
+    const params = new URLSearchParams({
+      ...(logsSearch && { search: logsSearch }),
+      ...(logsActionFilter && { action: logsActionFilter })
+    });
+    const url = `/api/admin/activity-logs/export?${params}`;
+    // Trigger download via a temporary link
+    const a = document.createElement('a');
+    a.href = url;
+    a.setAttribute('download', '');
+    // Need to include admin auth header — open in same tab via fetch+blob
+    fetch(url, { headers: { 'x-user-id': userId } })
+      .then(r => r.blob())
+      .then(blob => {
+        const blobUrl = URL.createObjectURL(blob);
+        const link = document.createElement('a');
+        link.href = blobUrl;
+        link.download = `activity-logs-${new Date().toISOString().slice(0,10)}.csv`;
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+        URL.revokeObjectURL(blobUrl);
+      })
+      .catch(() => alert('Export failed'));
+  };
+
   useEffect(() => {
     if (activeTab === 'users' && isAdmin) fetchUsers();
     if (activeTab === 'verify' && isAdmin) fetchPendingSkills();
     if (activeTab === 'skills' && isAdmin) fetchAllSkills();
+    if (activeTab === 'logs' && isAdmin) fetchActivityLogs(1);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeTab, isAdmin]);
 
@@ -2654,17 +2733,20 @@ function AdminDashboard() {
 
         {/* Tab Navigation */}
         <div className="flex gap-2 mb-6 flex-wrap">
-          {['stats', 'users', 'skills', 'verify'].map(tab => (
+          {[
+            { id: 'stats', label: '📊 Stats' },
+            { id: 'users', label: '👥 Users' },
+            { id: 'skills', label: `🎯 Skills (${allSkills.length})` },
+            { id: 'verify', label: `✅ Verify (${pendingSkills.length})` },
+            { id: 'logs', label: `📋 Activity Logs` }
+          ].map(tab => (
             <button
-              key={tab}
-              onClick={() => setActiveTab(tab)}
-              className={`px-4 py-2 rounded-lg font-semibold transition-colors ${activeTab === tab ? 'bg-credAccent text-credBlack' : 'bg-credGray text-credWhite hover:bg-credGray/80'
+              key={tab.id}
+              onClick={() => setActiveTab(tab.id)}
+              className={`px-4 py-2 rounded-lg font-semibold transition-colors ${activeTab === tab.id ? 'bg-credAccent text-credBlack' : 'bg-credGray text-credWhite hover:bg-credGray/80'
                 }`}
             >
-              {tab === 'stats' && '📊 Stats'}
-              {tab === 'users' && '👥 Users'}
-              {tab === 'skills' && `🎯 Skills (${allSkills.length})`}
-              {tab === 'verify' && `✅ Verify (${pendingSkills.length})`}
+              {tab.label}
             </button>
           ))}
         </div>
@@ -3040,6 +3122,263 @@ function AdminDashboard() {
                   </div>
                 );
               })
+            )}
+          </div>
+        )}
+
+        {/* Activity Logs Tab */}
+        {activeTab === 'logs' && (
+          <div>
+
+            {/* Summary mini-cards */}
+            {logsSummary.length > 0 && (
+              <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-3 mb-6">
+                {logsSummary.slice(0, 8).map(s => {
+                  const summaryColors = {
+                    USER_LOGIN: 'text-green-400', USER_LOGIN_FAILED: 'text-red-400',
+                    USER_SIGNUP: 'text-blue-400', USER_LOGOUT: 'text-gray-400',
+                    USER_BANNED: 'text-red-500', USER_UNBANNED: 'text-green-500',
+                    USER_DELETED: 'text-rose-500', SKILL_VERIFIED: 'text-emerald-400',
+                    SKILL_REJECTED: 'text-pink-400', SKILL_DELETED: 'text-rose-400',
+                    USER_PROMOTED_ADMIN: 'text-yellow-400'
+                  };
+                  const summaryEmojis = {
+                    USER_LOGIN: '🟢', USER_LOGIN_FAILED: '🔴', USER_SIGNUP: '🟦', USER_LOGOUT: '⚪',
+                    USER_BANNED: '🚫', USER_UNBANNED: '✅', USER_DELETED: '🗑️',
+                    SKILL_VERIFIED: '🏅', SKILL_REJECTED: '❌', SKILL_DELETED: '🗑️',
+                    USER_PROMOTED_ADMIN: '👑'
+                  };
+                  return (
+                    <button
+                      key={s._id}
+                      onClick={() => { setLogsActionFilter(s._id); fetchActivityLogs(1); }}
+                      className={`p-3 bg-credGray rounded-xl text-left hover:bg-credGray/70 transition-colors border-2 ${
+                        logsActionFilter === s._id ? 'border-credAccent' : 'border-transparent'
+                      }`}
+                    >
+                      <div className="text-lg">{summaryEmojis[s._id] || '📋'}</div>
+                      <div className={`text-xl font-bold ${summaryColors[s._id] || 'text-credWhite'}`}>{s.count}</div>
+                      <div className="text-xs text-credWhite/50 leading-tight mt-0.5">{s._id?.replace(/_/g, ' ')}</div>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+
+            {/* Toolbar: search + filter + action buttons */}
+            <div className="mb-4 flex flex-wrap gap-2 items-center">
+              <input
+                type="text"
+                placeholder="🔍 Search logs..."
+                value={logsSearch}
+                onChange={e => setLogsSearch(e.target.value)}
+                onKeyDown={e => e.key === 'Enter' && fetchActivityLogs(1)}
+                className="flex-1 min-w-[160px] px-4 py-2 rounded-lg bg-credGray text-credWhite border border-credBlack/30 focus:outline-none focus:border-credAccent"
+              />
+              <select
+                value={logsActionFilter}
+                onChange={e => { setLogsActionFilter(e.target.value); }}
+                className="px-3 py-2 rounded-lg bg-credGray text-credWhite border border-credBlack/30 text-sm"
+              >
+                <option value="">All Actions</option>
+                <optgroup label="🔐 Authentication">
+                  <option value="USER_LOGIN">✅ Login (Success)</option>
+                  <option value="USER_LOGIN_FAILED">🔴 Login (Failed)</option>
+                  <option value="USER_SIGNUP">🆕 Signup</option>
+                  <option value="USER_LOGOUT">🚪 Logout</option>
+                </optgroup>
+                <optgroup label="👥 User Management">
+                  <option value="USER_BANNED">User Banned</option>
+                  <option value="USER_UNBANNED">User Unbanned</option>
+                  <option value="USER_VERIFIED">User Verified</option>
+                  <option value="USER_UNVERIFIED">User Unverified</option>
+                  <option value="USER_PROMOTED_ADMIN">Promoted to Admin</option>
+                  <option value="USER_DEMOTED_ADMIN">Demoted from Admin</option>
+                  <option value="USER_DELETED">User Deleted</option>
+                </optgroup>
+                <optgroup label="🎯 Skill Management">
+                  <option value="SKILL_VERIFIED">Skill Verified</option>
+                  <option value="SKILL_REJECTED">Skill Rejected</option>
+                  <option value="SKILL_DELETED">Skill Deleted</option>
+                </optgroup>
+              </select>
+              {/* Action buttons */}
+              <button
+                onClick={() => fetchActivityLogs(1)}
+                className="px-4 py-2 bg-credAccent text-credBlack rounded-lg font-semibold text-sm hover:opacity-90 transition-opacity"
+              >
+                🔍 Filter
+              </button>
+              {logsActionFilter && (
+                <button
+                  onClick={() => { setLogsActionFilter(''); setLogsSearch(''); fetchActivityLogs(1); }}
+                  className="px-3 py-2 bg-credGray text-credWhite/70 rounded-lg text-sm hover:bg-credGray/70"
+                >
+                  ✕ Clear
+                </button>
+              )}
+              <div className="ml-auto flex gap-2">
+                <button
+                  onClick={() => fetchActivityLogs(logsPage)}
+                  title="Refresh"
+                  className="px-3 py-2 bg-credGray text-credWhite rounded-lg text-sm hover:bg-credGray/70 transition-colors"
+                >
+                  🔄 Refresh
+                </button>
+                <button
+                  onClick={handleExportLogs}
+                  title="Export as CSV"
+                  className="px-4 py-2 bg-blue-600 text-white rounded-lg font-semibold text-sm hover:bg-blue-700 transition-colors flex items-center gap-1"
+                >
+                  ⬇️ Export CSV
+                </button>
+                <button
+                  onClick={handleClearLogs}
+                  title="Delete all logs"
+                  className="px-4 py-2 bg-red-700 text-white rounded-lg font-semibold text-sm hover:bg-red-800 transition-colors flex items-center gap-1"
+                >
+                  🗑️ Clear Logs
+                </button>
+              </div>
+            </div>
+
+            {/* Stats bar */}
+            <div className="mb-3 text-xs text-credWhite/40">
+              {logsLoading ? 'Loading...' : `${logsTotal} total entries • Page ${logsPage} of ${logsTotalPages}`}
+            </div>
+
+            {/* Logs table */}
+            {logsLoading ? (
+              <div className="flex items-center justify-center py-16 text-credWhite/60">
+                <div className="animate-spin text-3xl mr-3">⏳</div> Loading activity logs...
+              </div>
+            ) : activityLogs.length === 0 ? (
+              <div className="text-center py-12 text-credWhite/60">
+                <div className="text-4xl mb-3">📋</div>
+                <p>No activity logs found.</p>
+                {(logsActionFilter || logsSearch) && (
+                  <button onClick={() => { setLogsActionFilter(''); setLogsSearch(''); fetchActivityLogs(1); }} className="mt-3 text-credAccent text-sm underline">Clear filters</button>
+                )}
+              </div>
+            ) : (
+              <div className="overflow-x-auto rounded-xl border border-credGray/30">
+                <table className="w-full text-sm">
+                  <thead>
+                    <tr className="bg-credGray text-credWhite/70 text-left">
+                      <th className="px-4 py-3 font-semibold whitespace-nowrap">Timestamp</th>
+                      <th className="px-4 py-3 font-semibold">User</th>
+                      <th className="px-4 py-3 font-semibold">Action</th>
+                      <th className="px-4 py-3 font-semibold">Description</th>
+                      <th className="px-4 py-3 font-semibold">Target</th>
+                      <th className="px-4 py-3 font-semibold">IP</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {activityLogs.map((log, idx) => {
+                      const actionColors = {
+                        USER_LOGIN: 'bg-green-500/20 text-green-400 border border-green-500/30',
+                        USER_LOGIN_FAILED: 'bg-red-500/30 text-red-400 border border-red-500/40',
+                        USER_SIGNUP: 'bg-blue-500/20 text-blue-400 border border-blue-500/30',
+                        USER_LOGOUT: 'bg-gray-500/20 text-gray-400 border border-gray-500/30',
+                        USER_BANNED: 'bg-red-500/20 text-red-400 border border-red-500/30',
+                        USER_UNBANNED: 'bg-green-500/20 text-green-300 border border-green-500/30',
+                        USER_VERIFIED: 'bg-blue-500/20 text-blue-400 border border-blue-500/30',
+                        USER_UNVERIFIED: 'bg-gray-500/20 text-gray-400 border border-gray-500/30',
+                        USER_PROMOTED_ADMIN: 'bg-yellow-500/20 text-yellow-400 border border-yellow-500/30',
+                        USER_DEMOTED_ADMIN: 'bg-orange-500/20 text-orange-400 border border-orange-500/30',
+                        USER_DELETED: 'bg-red-700/30 text-red-300 border border-red-700/40',
+                        SKILL_VERIFIED: 'bg-emerald-500/20 text-emerald-400 border border-emerald-500/30',
+                        SKILL_REJECTED: 'bg-pink-500/20 text-pink-400 border border-pink-500/30',
+                        SKILL_DELETED: 'bg-rose-700/30 text-rose-300 border border-rose-700/40',
+                        OTHER: 'bg-gray-500/20 text-gray-400 border border-gray-500/30',
+                      };
+                      const actionEmojis = {
+                        USER_LOGIN: '🟢', USER_LOGIN_FAILED: '🔴', USER_SIGNUP: '🆕', USER_LOGOUT: '🚪',
+                        USER_BANNED: '🚫', USER_UNBANNED: '✅', USER_VERIFIED: '🔵', USER_UNVERIFIED: '⚪',
+                        USER_PROMOTED_ADMIN: '👑', USER_DEMOTED_ADMIN: '🔽', USER_DELETED: '🗑️',
+                        SKILL_VERIFIED: '✅', SKILL_REJECTED: '❌', SKILL_DELETED: '🗑️', OTHER: '📋'
+                      };
+                      const colorClass = actionColors[log.action] || 'bg-credGray/30 text-credWhite/60 border border-credGray/20';
+                      const isAuthEvent = ['USER_LOGIN', 'USER_LOGIN_FAILED', 'USER_SIGNUP', 'USER_LOGOUT'].includes(log.action);
+                      return (
+                        <tr
+                          key={log._id || idx}
+                          className={`border-b border-credGray/20 hover:bg-credGray/20 transition-colors ${
+                            log.action === 'USER_LOGIN_FAILED' ? 'bg-red-950/20' :
+                            idx % 2 === 0 ? 'bg-credBlack/20' : ''
+                          }`}
+                        >
+                          <td className="px-4 py-3 text-credWhite/50 whitespace-nowrap text-xs">
+                            {new Date(log.createdAt).toLocaleString()}
+                          </td>
+                          <td className="px-4 py-3">
+                            <div className="font-medium text-credWhite text-xs">{log.adminName}</div>
+                            <div className="text-xs text-credWhite/40">{log.adminEmail}</div>
+                            {isAuthEvent && <div className="text-xs text-credWhite/30 mt-0.5">user</div>}
+                            {!isAuthEvent && <div className="text-xs text-yellow-400/70 mt-0.5">👑 admin</div>}
+                          </td>
+                          <td className="px-4 py-3">
+                            <span className={`inline-flex items-center gap-1 px-2 py-1 rounded-full text-xs font-semibold ${colorClass}`}>
+                              {actionEmojis[log.action] || '📌'} {log.action?.replace(/_/g, ' ')}
+                            </span>
+                          </td>
+                          <td className="px-4 py-3 text-credWhite/80 max-w-[260px] text-xs">
+                            {log.description}
+                          </td>
+                          <td className="px-4 py-3">
+                            {log.targetName ? (
+                              <div>
+                                <div className="text-credWhite font-medium text-xs">{log.targetName}</div>
+                                <div className="text-xs text-credWhite/40 capitalize">{log.targetType}</div>
+                              </div>
+                            ) : (
+                              <span className="text-credWhite/30">—</span>
+                            )}
+                          </td>
+                          <td className="px-4 py-3 font-mono text-xs text-credWhite/40">
+                            {log.metadata?.ip || '—'}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+
+            {/* Pagination */}
+            {logsTotalPages > 1 && (
+              <div className="flex justify-center items-center gap-2 mt-5">
+                <button
+                  onClick={() => fetchActivityLogs(1)}
+                  disabled={logsPage <= 1}
+                  className="px-3 py-2 rounded-lg bg-credGray text-credWhite disabled:opacity-40 hover:bg-credGray/70 transition-colors text-sm"
+                >
+                  « First
+                </button>
+                <button
+                  onClick={() => fetchActivityLogs(logsPage - 1)}
+                  disabled={logsPage <= 1}
+                  className="px-4 py-2 rounded-lg bg-credGray text-credWhite disabled:opacity-40 hover:bg-credGray/70 transition-colors"
+                >
+                  ← Prev
+                </button>
+                <span className="text-credWhite/60 text-sm px-2">Page {logsPage} of {logsTotalPages}</span>
+                <button
+                  onClick={() => fetchActivityLogs(logsPage + 1)}
+                  disabled={logsPage >= logsTotalPages}
+                  className="px-4 py-2 rounded-lg bg-credGray text-credWhite disabled:opacity-40 hover:bg-credGray/70 transition-colors"
+                >
+                  Next →
+                </button>
+                <button
+                  onClick={() => fetchActivityLogs(logsTotalPages)}
+                  disabled={logsPage >= logsTotalPages}
+                  className="px-3 py-2 rounded-lg bg-credGray text-credWhite disabled:opacity-40 hover:bg-credGray/70 transition-colors text-sm"
+                >
+                  Last »
+                </button>
+              </div>
             )}
           </div>
         )}

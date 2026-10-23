@@ -4,6 +4,7 @@ const User = require('../models/User');
 const Skill = require('../models/Skill');
 const Match = require('../models/Match');
 const Message = require('../models/Message');
+const ActivityLog = require('../models/ActivityLog');
 
 // Admin emails that are automatically granted admin access
 const ADMIN_EMAILS = [
@@ -37,6 +38,25 @@ const isAdmin = async (req, res, next) => {
     }
 };
 
+// Helper: log an admin activity
+const logActivity = async ({ adminUser, action, description, targetType = 'user', targetId = null, targetName = null, metadata = {} }) => {
+    try {
+        await ActivityLog.create({
+            adminId: adminUser._id,
+            adminName: adminUser.name,
+            adminEmail: adminUser.email,
+            action,
+            description,
+            targetType,
+            targetId,
+            targetName,
+            metadata
+        });
+    } catch (err) {
+        console.error('Failed to write activity log:', err);
+    }
+};
+
 // ==================== DASHBOARD STATS ====================
 
 // Get admin dashboard stats
@@ -58,6 +78,7 @@ router.get('/stats', isAdmin, async (req, res) => {
         });
         const verifiedSkills = await Skill.countDocuments({ verificationStatus: 'verified' });
         const bannedUsers = await User.countDocuments({ isBanned: true });
+        const totalActivityLogs = await ActivityLog.countDocuments();
 
         res.json({
             totalUsers,
@@ -67,7 +88,8 @@ router.get('/stats', isAdmin, async (req, res) => {
             completedMatches,
             pendingVerifications,
             verifiedSkills,
-            bannedUsers
+            bannedUsers,
+            totalActivityLogs
         });
     } catch (err) {
         console.error('Error getting stats:', err);
@@ -126,17 +148,55 @@ router.put('/users/:id', isAdmin, async (req, res) => {
             return res.status(404).json({ message: 'User not found.' });
         }
 
-        // Update fields
-        if (typeof makeAdmin === 'boolean') user.isAdmin = makeAdmin;
+        // Update fields and log each change
+        if (typeof makeAdmin === 'boolean') {
+            const wasAdmin = user.isAdmin;
+            user.isAdmin = makeAdmin;
+            if (makeAdmin !== wasAdmin) {
+                await logActivity({
+                    adminUser: req.adminUser,
+                    action: makeAdmin ? 'USER_PROMOTED_ADMIN' : 'USER_DEMOTED_ADMIN',
+                    description: `${makeAdmin ? 'Promoted' : 'Demoted'} user "${user.name}" (${user.email}) ${makeAdmin ? 'to' : 'from'} admin`,
+                    targetType: 'user',
+                    targetId: user._id,
+                    targetName: user.name,
+                    metadata: { email: user.email, makeAdmin }
+                });
+            }
+        }
         if (typeof isVerified === 'boolean') {
+            const wasVerified = user.isVerified;
             user.isVerified = isVerified;
             if (isVerified) user.verifiedAt = new Date();
+            if (isVerified !== wasVerified) {
+                await logActivity({
+                    adminUser: req.adminUser,
+                    action: isVerified ? 'USER_VERIFIED' : 'USER_UNVERIFIED',
+                    description: `${isVerified ? 'Verified' : 'Unverified'} user "${user.name}" (${user.email})`,
+                    targetType: 'user',
+                    targetId: user._id,
+                    targetName: user.name,
+                    metadata: { email: user.email, isVerified }
+                });
+            }
         }
         if (typeof isBanned === 'boolean') {
+            const wasBanned = user.isBanned;
             user.isBanned = isBanned;
             if (isBanned) {
                 user.bannedAt = new Date();
                 user.bannedReason = bannedReason || 'Violated terms of service';
+            }
+            if (isBanned !== wasBanned) {
+                await logActivity({
+                    adminUser: req.adminUser,
+                    action: isBanned ? 'USER_BANNED' : 'USER_UNBANNED',
+                    description: `${isBanned ? 'Banned' : 'Unbanned'} user "${user.name}" (${user.email})${isBanned && bannedReason ? ` – Reason: ${bannedReason}` : ''}`,
+                    targetType: 'user',
+                    targetId: user._id,
+                    targetName: user.name,
+                    metadata: { email: user.email, bannedReason: bannedReason || null }
+                });
             }
         }
 
@@ -156,6 +216,9 @@ router.delete('/users/:id', isAdmin, async (req, res) => {
             return res.status(404).json({ message: 'User not found.' });
         }
 
+        const userName = user.name;
+        const userEmail = user.email;
+
         // Delete user's skills
         await Skill.deleteMany({ userId: req.params.id });
 
@@ -171,6 +234,16 @@ router.delete('/users/:id', isAdmin, async (req, res) => {
 
         // Delete user
         await User.findByIdAndDelete(req.params.id);
+
+        await logActivity({
+            adminUser: req.adminUser,
+            action: 'USER_DELETED',
+            description: `Deleted user "${userName}" (${userEmail}) and all associated data`,
+            targetType: 'user',
+            targetId: req.params.id,
+            targetName: userName,
+            metadata: { email: userEmail }
+        });
 
         res.json({ message: 'User and all associated data deleted.' });
     } catch (err) {
@@ -234,7 +307,7 @@ router.put('/skills/:id/verify', isAdmin, async (req, res) => {
             return res.status(400).json({ message: 'Invalid status. Use "verified" or "rejected".' });
         }
 
-        const skill = await Skill.findById(req.params.id);
+        const skill = await Skill.findById(req.params.id).populate('userId', 'name email');
         if (!skill) {
             return res.status(404).json({ message: 'Skill not found.' });
         }
@@ -245,6 +318,21 @@ router.put('/skills/:id/verify', isAdmin, async (req, res) => {
             skill.verifiedBy = req.adminUser._id;
         }
         await skill.save();
+
+        // Log the activity
+        await logActivity({
+            adminUser: req.adminUser,
+            action: status === 'verified' ? 'SKILL_VERIFIED' : 'SKILL_REJECTED',
+            description: `${status === 'verified' ? 'Verified' : 'Rejected'} skill "${skill.skillName}" belonging to ${skill.userId?.name || 'Unknown'} (${skill.userId?.email || ''})`,
+            targetType: 'skill',
+            targetId: skill._id,
+            targetName: skill.skillName,
+            metadata: {
+                ownerName: skill.userId?.name,
+                ownerEmail: skill.userId?.email,
+                skillCategory: skill.category
+            }
+        });
 
         // Notify the user
         const Notification = require('../models/Notification');
@@ -283,7 +371,8 @@ router.delete('/skills/:id', isAdmin, async (req, res) => {
         const skillInfo = {
             skillName: skill.skillName,
             type: skill.type,
-            userName: skill.userId?.name || 'Unknown'
+            userName: skill.userId?.name || 'Unknown',
+            userEmail: skill.userId?.email || ''
         };
 
         // Delete any matches associated with this skill
@@ -291,6 +380,16 @@ router.delete('/skills/:id', isAdmin, async (req, res) => {
 
         // Delete the skill
         await Skill.findByIdAndDelete(req.params.id);
+
+        await logActivity({
+            adminUser: req.adminUser,
+            action: 'SKILL_DELETED',
+            description: `Deleted skill "${skillInfo.skillName}" (${skillInfo.type}) posted by ${skillInfo.userName} (${skillInfo.userEmail})`,
+            targetType: 'skill',
+            targetId: req.params.id,
+            targetName: skillInfo.skillName,
+            metadata: { ownerName: skillInfo.userName, ownerEmail: skillInfo.userEmail, type: skillInfo.type }
+        });
 
         console.log(`Admin deleted skill: ${skillInfo.skillName} (${skillInfo.type}) from user ${skillInfo.userName}`);
         res.json({
@@ -337,7 +436,139 @@ router.get('/skills/all', isAdmin, async (req, res) => {
     }
 });
 
+// ==================== ACTIVITY LOGS ====================
+
+// Get activity logs with pagination and filtering
+router.get('/activity-logs', isAdmin, async (req, res) => {
+    try {
+        const page = parseInt(req.query.page) || 1;
+        const limit = parseInt(req.query.limit) || 30;
+        const action = req.query.action || '';
+        const adminId = req.query.adminId || '';
+        const search = req.query.search || '';
+
+        const query = {};
+        if (action) query.action = action;
+        if (adminId) query.adminId = adminId;
+        if (search) {
+            query.$or = [
+                { description: { $regex: search, $options: 'i' } },
+                { adminName: { $regex: search, $options: 'i' } },
+                { targetName: { $regex: search, $options: 'i' } }
+            ];
+        }
+
+        const logs = await ActivityLog.find(query)
+            .sort('-createdAt')
+            .skip((page - 1) * limit)
+            .limit(limit);
+
+        const total = await ActivityLog.countDocuments(query);
+
+        res.json({
+            logs,
+            pagination: {
+                page,
+                limit,
+                total,
+                pages: Math.ceil(total / limit)
+            }
+        });
+    } catch (err) {
+        console.error('Error getting activity logs:', err);
+        res.status(500).json({ message: 'Server error.' });
+    }
+});
+
+// Export activity logs as CSV
+router.get('/activity-logs/export', isAdmin, async (req, res) => {
+    try {
+        const action = req.query.action || '';
+        const search = req.query.search || '';
+
+        const query = {};
+        if (action) query.action = action;
+        if (search) {
+            query.$or = [
+                { description: { $regex: search, $options: 'i' } },
+                { adminName: { $regex: search, $options: 'i' } },
+                { targetName: { $regex: search, $options: 'i' } }
+            ];
+        }
+
+        const logs = await ActivityLog.find(query).sort('-createdAt').limit(5000);
+
+        // Build CSV
+        const header = 'Timestamp,Admin Name,Admin Email,Action,Description,Target Name,Target Type,IP\n';
+        const rows = logs.map(log => {
+            const ip = log.metadata?.ip || '';
+            const escape = (v) => `"${String(v || '').replace(/"/g, '""')}"`;
+            return [
+                escape(new Date(log.createdAt).toISOString()),
+                escape(log.adminName),
+                escape(log.adminEmail),
+                escape(log.action),
+                escape(log.description),
+                escape(log.targetName || ''),
+                escape(log.targetType || ''),
+                escape(ip)
+            ].join(',');
+        }).join('\n');
+
+        const csv = header + rows;
+        const filename = `activity-logs-${new Date().toISOString().slice(0, 10)}.csv`;
+
+        res.setHeader('Content-Type', 'text/csv');
+        res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+        res.send(csv);
+    } catch (err) {
+        console.error('Error exporting activity logs:', err);
+        res.status(500).json({ message: 'Server error.' });
+    }
+});
+
+// Get activity log summary (counts per action)
+router.get('/activity-logs/summary', isAdmin, async (req, res) => {
+    try {
+        const summary = await ActivityLog.aggregate([
+            { $group: { _id: '$action', count: { $sum: 1 }, lastOccurrence: { $max: '$createdAt' } } },
+            { $sort: { count: -1 } }
+        ]);
+        const total = await ActivityLog.countDocuments();
+        res.json({ summary, total });
+    } catch (err) {
+        console.error('Error getting activity log summary:', err);
+        res.status(500).json({ message: 'Server error.' });
+    }
+});
+
+// Clear activity logs (with optional action filter)
+router.delete('/activity-logs', isAdmin, async (req, res) => {
+    try {
+        const { action } = req.query;
+        const query = action ? { action } : {};
+        const result = await ActivityLog.deleteMany(query);
+
+        // Log that clear happened (only if clearing all, not filtered)
+        if (!action) {
+            await logActivity({
+                adminUser: req.adminUser,
+                action: 'OTHER',
+                description: `Cleared all activity logs (${result.deletedCount} entries deleted)`,
+                targetType: 'system',
+                metadata: { deletedCount: result.deletedCount }
+            });
+        }
+
+        res.json({ message: `Deleted ${result.deletedCount} log entries.`, deletedCount: result.deletedCount });
+    } catch (err) {
+        console.error('Error clearing activity logs:', err);
+        res.status(500).json({ message: 'Server error.' });
+    }
+});
+
 // ==================== CHECK ADMIN STATUS ====================
+
 
 // Check if current user is admin
 router.get('/check', async (req, res) => {
